@@ -1,4 +1,4 @@
-import type { Segment, Settings, Transcript, Word } from './protocol.js';
+import type { CommitReason, Segment, Settings, Transcript, Word, WordObservation } from './protocol.js';
 
 export function normalize(word: string) {
   return word.toLocaleLowerCase('en').replace(/’/g, "'").replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
@@ -58,7 +58,8 @@ export class Stabilizer {
   private id = '';
   private history: Word[][] = [];
   private words: Word[] = [];
-  private seen: number[] = [];
+  private seen: WordObservation[] = [];
+  private eligible: (number | undefined)[] = [];
   private firstInterim?: number;
   private committed: Word[] = [];
   private stableSince?: number;
@@ -69,7 +70,7 @@ export class Stabilizer {
 
   constructor(private settings: Settings, private callbacks: Callbacks) {}
 
-  update(result: Transcript, now: number) {
+  update(result: Transcript, now: number, submittedThrough?: number) {
     if (this.finalIds.has(result.id)) return 0;
     let abandoned = 0;
     if (this.id !== result.id) {
@@ -77,7 +78,10 @@ export class Stabilizer {
       this.id = result.id;
     }
     const previous = samePrefix(this.words, result.words);
-    this.seen = result.words.map((_, i) => i < previous ? this.seen[i] : now);
+    this.seen = result.words.map((word, i) => i < previous ? this.seen[i] : {
+      at: now, final: result.final, start: word.start, end: word.end, audioThrough: result.audioThrough, submittedThrough,
+    });
+    this.eligible = this.eligible.slice(0, previous);
     this.words = result.words;
     if (!result.final && result.words.length) this.firstInterim ??= now;
 
@@ -105,7 +109,7 @@ export class Stabilizer {
     }
 
     if (result.final) {
-      this.emit(this.words.length, now);
+      this.emit(this.words.length, now, 'final');
       this.finalIds.add(result.id);
       if (this.finalIds.size > 128) this.finalIds.delete(this.finalIds.values().next().value!);
       this.clear();
@@ -115,6 +119,16 @@ export class Stabilizer {
       this.history = [];
       this.stableSince = undefined;
       this.stableHead = undefined;
+      return abandoned;
+    }
+    if (this.settings.profile === 'ultra') {
+      const last = this.words.at(-1)!;
+      // Earlier interim tokens have right-hand context. For Nova's revisable
+      // trailing token require a repeat or a confident word with audio beyond it.
+      const tailReady = this.settings.stt === 'cartesia' || previous === this.words.length ||
+        (last.confidence !== undefined && last.confidence >= 0.9 && last.end !== undefined &&
+         submittedThrough !== undefined && submittedThrough - last.end >= 0.12);
+      this.emit(this.words.length - Number(!tailReady), now, 'interim');
       return abandoned;
     }
     this.history.push(this.words);
@@ -129,8 +143,9 @@ export class Stabilizer {
   }
 
   tick(now: number, pause = false) {
-    if (this.settings.strategy === 'final-only') return;
+    if (this.settings.profile === 'ultra' || this.settings.strategy === 'final-only') return;
     const stableEnd = this.stableEnd();
+    for (let i = this.boundary; i < stableEnd; i++) this.eligible[i] ??= now;
     const available = stableEnd - this.boundary;
     const minimum = Math.max(this.settings.stableWords, this.settings.minSegmentWords);
     if (available < minimum) {
@@ -138,7 +153,7 @@ export class Stabilizer {
       this.stableHead = undefined;
       return;
     }
-    const seenAt = this.seen[this.boundary];
+    const seenAt = this.seen[this.boundary]?.at;
     if (this.stableHead !== seenAt) {
       this.stableHead = seenAt;
       this.stableSince = now;
@@ -147,21 +162,24 @@ export class Stabilizer {
     const punctuation = adaptive ? this.words.slice(this.boundary, stableEnd)
       .findIndex((word, index) => index + 1 >= minimum && /[,.!?;:][\p{Pe}"']*$/u.test(word.text)) : -1;
     const elapsed = now - (this.stableSince ?? now);
-    if (punctuation >= 0) this.emit(this.boundary + punctuation + 1, now);
-    else if (available >= this.settings.segmentWords || elapsed >= this.settings.maxWaitMs || (adaptive && pause)) {
-      this.emit(stableEnd, now);
-    }
+    if (punctuation >= 0) this.emit(this.boundary + punctuation + 1, now, 'punctuation');
+    else if (available >= this.settings.segmentWords) this.emit(stableEnd, now, 'target');
+    else if (elapsed >= this.settings.maxWaitMs) this.emit(stableEnd, now, 'timeout');
+    else if (adaptive && pause) this.emit(stableEnd, now, 'pause');
   }
 
-  private emit(end: number, now: number) {
+  private emit(end: number, now: number, reason: CommitReason) {
     if (end <= this.boundary) return;
     const stableAt = this.stableSince ?? now;
     let wordStart = this.committed.length;
     while (this.boundary < end) {
-      const words = this.words.slice(this.boundary, Math.min(this.boundary + 24, end));
+      const limit = Math.min(this.boundary + 24, end);
+      const words = this.words.slice(this.boundary, limit);
       this.callbacks.segment({
         text: words.map(word => word.text).join(' '), words, windowId: this.id, wordStart, stableAt,
-        firstInterim: this.firstInterim, firstWordSeenAt: this.seen[this.boundary] ?? now,
+        firstInterim: this.firstInterim, firstWordSeenAt: this.seen[this.boundary]?.at ?? now,
+        committedAt: now, reason, observations: this.seen.slice(this.boundary, limit),
+        eligibleAt: words.map((_, i) => this.eligible[this.boundary + i] ?? now),
       });
       this.boundary += words.length;
       wordStart += words.length;
@@ -180,6 +198,7 @@ export class Stabilizer {
     this.history = [];
     this.words = [];
     this.seen = [];
+    this.eligible = [];
     this.committed = [];
     this.firstInterim = undefined;
     this.stableSince = undefined;
@@ -188,4 +207,6 @@ export class Stabilizer {
     this.boundary = 0;
     return abandoned;
   }
+
+  resetWindows() { this.finalIds.clear(); }
 }

@@ -115,9 +115,37 @@ test('Cartesia cancellation sends the documented context cancellation', async t 
   tts.submit(['hello', 'world'], performance.now());
   tts.dispose(true);
   for (let i = 0; i < 100 && !mock.controls.some(item => item.data.cancel); i++) await delay(10);
-  const birth = mock.controls.find(item => item.data.transcript === 'hello')?.data.context_id;
+  const birth = mock.controls.find(item => item.data.transcript === 'hello world')?.data.context_id;
   assert.ok(birth);
   assert.equal(mock.controls.find(item => item.data.cancel)?.data.context_id, birth);
+});
+
+test('ultra submits another Sonic continuation before the first completes and sends PCM in text order', async t => {
+  let release!: () => void;
+  const firstFlushGate = new Promise<void>(resolve => { release = resolve; });
+  const mock = await mockProviders({ firstFlushGate });
+  const settings = { ...defaults, profile: 'ultra', tts: 'cartesia', voice: voices.cartesia[0].id, fallback: false } as const;
+  const { events, output, client, wait, send, dispose } = await openSession(mock, settings);
+  t.after(() => { dispose(); release(); });
+  await wait(() => events.some(event => event.type === 'ready'));
+  for (let id = 0; id < 12; id++) client.send(packet(id, new Int16Array(160)));
+  const submissions = () => mock.controls.filter(item => item.route === '/tts/websocket' && item.data.continue === true);
+  await wait(() => submissions().length === 2);
+  assert.equal(submissions()[0].data.context_id, submissions()[1].data.context_id);
+  assert.ok(submissions().every(item => item.data.max_buffer_delay_ms === 0 && item.data.flush === undefined));
+  assert.equal(output.length, 0);
+  send({ type: 'stop' });
+  release();
+  await wait(() => events.some(event => event.type === 'done'));
+  assert.deepEqual([...new Set(output.map(item => item.id))], [1, 2]);
+  const first = events.findLast(event => event.type === 'group' && event.group.id === 1);
+  const second = events.findLast(event => event.type === 'group' && event.group.id === 2);
+  assert.ok(first?.type === 'group' && second?.type === 'group');
+  assert.equal(first.group.providerFlush, 0);
+  assert.equal(second.group.providerFlush, 1);
+  assert.ok(second.group.firstAudioAt! < first.group.firstAudioAt!);
+  assert.ok(second.group.firstSentAt! >= first.group.outputDoneAt!);
+  assert.equal(events.filter(event => event.type === 'error').length, 0);
 });
 
 test('Aura rolling quota rejects excess flushes and character throughput', () => {

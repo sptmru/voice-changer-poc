@@ -75,7 +75,7 @@ export class PlaybackQueue {
     return true;
   }
 
-  pull(output: Float32Array, first: (id: number, at: number) => void) {
+  pull(output: Float32Array, first: (id: number, at: number) => void, consumed?: (id: number, count: number, through: number) => void) {
     let written = 0;
     while (written < output.length && this.blocks.length) {
       const block = this.blocks[0];
@@ -85,6 +85,7 @@ export class PlaybackQueue {
       block.offset += count;
       written += count;
       this.length -= count;
+      consumed?.(block.id, count, written);
       if (block.offset === block.pcm.length) {
         this.released += block.units;
         this.blocks.shift();

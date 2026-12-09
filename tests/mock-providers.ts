@@ -4,7 +4,9 @@ import type { AddressInfo } from 'node:net';
 import type { WebSocket } from 'ws';
 import type { ProviderEnv } from '../server/providers.js';
 
-export async function mockProviders(options: { intervalMs?: number; synthesisMs?: number; batchText?: string; failTts?: boolean } = {}) {
+export async function mockProviders(options: {
+  intervalMs?: number; synthesisMs?: number; batchText?: string; failTts?: boolean; firstFlushGate?: Promise<void>;
+} = {}) {
   const mock = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(mock, 'listening');
   const base = `ws://127.0.0.1:${(mock.address() as AddressInfo).port}`;
@@ -89,15 +91,19 @@ export async function mockProviders(options: { intervalMs?: number; synthesisMs?
           ws.send(pcm.subarray(101));
           json({ type: 'Flushed', sequence_id: 0 });
         }
-      } else if (data.continue === true && data.flush === true) {
+      } else if (data.continue === true && (data.flush === true || data.max_buffer_delay_ms === 0)) {
         const context = String(data.context_id);
-        const id = (flushed.get(context) ?? 0) + 1;
-        flushed.set(context, id);
+        const id = flushed.get(context) ?? 0;
+        flushed.set(context, id + 1);
         const pcm = tone(options.synthesisMs ?? 35);
-        for (let offset = 0; offset < pcm.length; offset += 24000) {
-          json({ type: 'chunk', context_id: context, flush_id: id, data: pcm.subarray(offset, offset + 24000).toString('base64'), done: false });
-        }
-        json({ type: 'flush_done', context_id: context, flush_id: id, flush_done: true, done: false });
+        const emit = () => {
+          for (let offset = 0; offset < pcm.length; offset += 24000) {
+            json({ type: 'chunk', context_id: context, flush_id: id, data: pcm.subarray(offset, offset + 24000).toString('base64'), done: false });
+          }
+          json({ type: 'flush_done', context_id: context, flush_id: id, flush_done: true, done: false });
+        };
+        if (id === 0 && options.firstFlushGate) void options.firstFlushGate.then(emit);
+        else emit();
       } else if (data.continue === false) {
         json({ type: 'done', context_id: data.context_id, done: true });
       }

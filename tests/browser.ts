@@ -88,6 +88,17 @@ try {
     assert.ok(result.latencyMs.tts.n > 0);
     assert.ok(result.latencyMs.e2e.n > 0);
     assert.ok(result.renderedMs > 0);
+    assert.ok(result.waterfall.some((segment: { groupOnsetMs?: number; groupEndReferenceMs?: number }) =>
+      segment.groupOnsetMs !== undefined && segment.groupEndReferenceMs !== undefined && segment.groupOnsetMs >= segment.groupEndReferenceMs));
+    assert.ok(result.traces.every((group: { renderedAtFrame?: number; renderedThroughFrame?: number }) =>
+      group.renderedAtFrame !== undefined && group.renderedThroughFrame !== undefined && group.renderedThroughFrame > group.renderedAtFrame));
+    assert.ok(result.latencyMs.playbackQueue.n > 0);
+    await page.getByRole('heading', { name: 'Segment waterfall' }).waitFor();
+    await page.getByLabel('Segment', { exact: true }).selectOption({ index: 1 });
+    const [trace] = await Promise.all([
+      page.waitForEvent('download'), page.getByRole('button', { name: 'Export trace' }).click(),
+    ]);
+    assert.equal(trace.suggestedFilename(), 'voice-waterfall.json');
     assert.equal(result.errors.length, 0, JSON.stringify(result.errors));
     if (long) {
       assert.ok(result.elapsedInputMs > 60_000);

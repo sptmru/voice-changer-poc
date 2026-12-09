@@ -1,13 +1,13 @@
 import { Resampler, dbFromPower, pcm16, phonePcm } from '../shared/audio.js';
 import { packet, rates, unpack } from '../shared/protocol.js';
-import type { Counters, Group, Segment, ServerEvent, Settings, Transcript } from '../shared/protocol.js';
+import type { Counters, Group, Segment, SegmentTrace, ServerEvent, Settings, SourceFrame, Transcript } from '../shared/protocol.js';
 import { Stabilizer } from '../shared/text.js';
 import { ProviderError, TTS_RATE } from './providers.js';
 import type { ProviderFactory, SttStream, TtsStream } from './providers.js';
 
-type Frame = { start: number; samples: number; seq: number; receivedAt: number };
-type Pending = { segment: Segment; queuedAt: number; source?: Frame; offsetMs?: number };
-type Batch = { group: Group; words: number; lastProgress: number };
+type Frame = { start: number; samples: number; seq: number; receivedAt: number; sentToSttAt: number };
+type Pending = { segment: Segment; trace: SegmentTrace };
+type Batch = { group: Group; words: number; lastProgress: number; held: Int16Array[] };
 
 export class ConversionSession {
   readonly inputRate: number;
@@ -35,9 +35,11 @@ export class ConversionSession {
   private firstTextId?: string;
   private commitments: { window: string; start: number; end: number; groupId: number }[] = [];
   private nextGroup = 1;
+  private nextSegment = 1;
   private pending: Pending[] = [];
   private flushRequested = false;
-  private active?: Batch;
+  private active = new Map<number, Batch>();
+  private heldSamples = 0;
   private frames: Frame[] = [];
   private streamSamples = 0;
   private sentSamples = 0;
@@ -111,8 +113,8 @@ export class ConversionSession {
       // Attach rejection handling even if the TTS factory throws synchronously.
       void sttReady.catch(() => {});
       this.tts = this.factory.tts(this.settings, {
-        audio: pcm => { if (current()) this.synthAudio(pcm); },
-        done: () => { if (current()) this.finishBatch(); },
+        audio: (pcm, id) => { if (current()) this.synthAudio(pcm, id); },
+        done: id => { if (current()) this.finishBatch(id); },
         failure: error => { if (current()) this.fail(error); },
       });
       const ttsReady = this.tts.ready.then(() => {
@@ -125,7 +127,7 @@ export class ConversionSession {
     }
   }
 
-  media(data: Buffer) {
+  media(data: Buffer, receivedAt = performance.now()) {
     if (this.closed || this.stopping || !this.opened) return;
     let input: ReturnType<typeof unpack>;
     try { input = unpack(data.buffer, data.byteOffset, data.byteLength); }
@@ -137,7 +139,7 @@ export class ConversionSession {
     }
     const duration = pcm.length * 1000 / this.inputRate;
     this.latestSeq = id;
-    const now = performance.now();
+    const now = receivedAt;
     this.latestInputAt = now;
     this.counters.inputMs += duration;
     if (!this.ready || this.waitingForFreshAudio) {
@@ -160,13 +162,14 @@ export class ConversionSession {
       this.lastVoiceAt = now;
       this.voicedSinceResult += duration;
     }
+    const sentToSttAt = performance.now();
     try { this.stt.audio(audio); }
     catch {
       this.counters.droppedInputMs += duration;
       this.fail(new ProviderError('Could not send PCM to STT'));
       return;
     }
-    this.frames.push({ start: this.streamSamples, samples: pcm.length, seq: id, receivedAt: now });
+    this.frames.push({ start: this.streamSamples, samples: pcm.length, seq: id, receivedAt: now, sentToSttAt });
     this.streamSamples += pcm.length;
     this.counters.sttAudioMs += duration;
     if (this.frames.length > Math.ceil(45_000 / this.settings.frameMs) + 32) this.frames.shift();
@@ -191,47 +194,80 @@ export class ConversionSession {
       }
     }
     if (text || value.final) this.io.event({ type: 'transcript', stage: value.final ? 'final' : 'interim', text, at: now });
-    this.counters.abandonedWords += this.stabilizer.update(value, now);
+    this.counters.abandonedWords += this.stabilizer.update(value, now, this.streamSamples / this.inputRate);
     if (value.boundary && this.pending.length) this.flushRequested = true;
-    this.pump(now);
+    this.pump(performance.now());
+  }
+
+  private sourceFrame(seconds: number | undefined, exclusiveEnd = false): SourceFrame | undefined {
+    if (seconds === undefined || !Number.isFinite(seconds)) return;
+    const sample = Math.round(seconds * this.inputRate);
+    const index = sample - Number(exclusiveEnd);
+    const source = this.frames.findLast(frame => frame.start <= index && index < frame.start + frame.samples);
+    if (source) return { seq: source.seq, sample, offsetMs: (sample - source.start) * 1000 / this.inputRate,
+      receivedAt: source.receivedAt, sentToSttAt: source.sentToSttAt };
   }
 
   private segment(segment: Segment) {
-    const first = segment.words[0]?.start;
-    const sample = first === undefined ? undefined : Math.round(first * this.inputRate);
-    const source = sample === undefined ? undefined : this.frames.findLast(frame => frame.start <= sample && sample < frame.start + frame.samples);
-    this.pending.push({ segment, source, queuedAt: performance.now(), offsetMs: source && sample !== undefined ? (sample - source.start) * 1000 / this.inputRate : undefined });
+    const trace: SegmentTrace = {
+      id: this.nextSegment++, generation: this.generation, windowId: segment.windowId, wordStart: segment.wordStart, text: segment.text,
+      committedAt: segment.committedAt, queuedAt: performance.now(), reason: segment.reason,
+      words: segment.words.map((word, i) => ({ ...word, firstSeen: segment.observations[i], eligibleAt: segment.eligibleAt[i],
+        onsetFrame: this.sourceFrame(word.start), endFrame: this.sourceFrame(word.end, true) })),
+    };
+    this.pending.push({ segment, trace });
+    this.io.event({ type: 'segment', segment: trace });
   }
 
   private pump(now: number) {
-    if (!this.ready || !this.tts || this.active || !this.pending.length) return;
-    const age = now - this.pending[0].queuedAt;
+    if (!this.ready || !this.tts || !this.pending.length) return;
+    const age = now - this.pending[0].trace.queuedAt;
     const count = this.pending.reduce((sum, item) => sum + item.segment.words.length, 0);
     if (!this.flushRequested && !this.sttDone && this.settings.flush !== 'segment') {
       const adaptive = this.settings.flush === 'adaptive';
       if (age < (adaptive ? Math.min(this.settings.maxWaitMs, 220) : this.settings.maxWaitMs) && (!adaptive || count < 10)) return;
     }
+    for (const { trace } of this.pending) {
+      if (trace.dispatchEligibleAt !== undefined) continue;
+      trace.dispatchEligibleAt = now;
+      if (this.active.size >= this.tts.maxInFlight) trace.blockedByGroup = this.active.keys().next().value;
+    }
+    while (this.ready && this.tts && this.active.size < this.tts.maxInFlight && this.pending.length) {
+      this.submitBatch();
+      // The next group must qualify independently under a grouping policy.
+      if (this.settings.flush !== 'segment') break;
+    }
+  }
+
+  private submitBatch() {
+    if (!this.tts) return;
     const parts: Pending[] = [];
     let words = 0;
     while (this.pending.length) {
       const item = this.pending[0];
-      if (parts.length && words + item.segment.words.length > 16) break;
+      if (parts.length && (this.settings.profile === 'ultra' || words + item.segment.words.length > 16)) break;
       parts.push(this.pending.shift()!);
       words += item.segment.words.length;
     }
     if (!this.pending.length) this.flushRequested = false;
     const first = parts[0];
+    const onset = first.trace.words[0]?.onsetFrame;
+    const now = performance.now();
     const group: Group = {
       id: this.nextGroup++, text: parts.map(item => item.segment.text).join(' '),
-      inputSeq: first.source?.seq, inputOffsetMs: first.offsetMs, backendReceived: first.source?.receivedAt,
+      inputSeq: onset?.seq, inputOffsetMs: onset?.offsetMs, backendReceived: onset?.receivedAt,
       firstInterim: first.segment.firstInterim, stableAt: first.segment.stableAt, wordSeenAt: first.segment.firstWordSeenAt,
-      submittedAt: now, flushAt: now,
+      submittedAt: now, segmentIds: parts.map(item => item.trace.id),
     };
-    this.active = { group, words, lastProgress: now };
+    this.active.set(group.id, { group, words, lastProgress: now, held: [] });
     try {
-      this.counters.chars += this.tts.submit(parts.map(item => item.segment.text), now);
+      const { chars, ...provider } = this.tts.submit(parts.map(item => item.segment.text), now, group.id);
+      Object.assign(group, provider);
+      this.counters.chars += chars;
       this.counters.flushes++;
-      for (const { segment } of parts) {
+      for (const { segment, trace } of parts) {
+        trace.groupId = group.id;
+        this.io.event({ type: 'segment', segment: trace });
         this.commitments.push({ window: segment.windowId, start: segment.wordStart,
           end: segment.wordStart + segment.words.length, groupId: group.id });
       }
@@ -239,6 +275,7 @@ export class ConversionSession {
       this.io.event({ type: 'group', group });
       this.io.event({ type: 'transcript', stage: 'sent', text: group.text, at: now });
     } catch (error) {
+      for (const { trace } of parts) this.io.event({ type: 'segment', segment: { ...trace, abandoned: true } });
       this.fail(error instanceof ProviderError ? error : new ProviderError('Could not submit text to TTS'));
     }
   }
@@ -249,16 +286,34 @@ export class ConversionSession {
     return this.settings.mode === 'telephony' && !this.passthrough ? phonePcm(pcm) : pcm;
   }
 
-  private synthAudio(pcm: Int16Array) {
-    if (!this.active) return;
-    const { group } = this.active;
+  private synthAudio(pcm: Int16Array, id: number) {
+    const batch = this.active.get(id);
+    if (!batch) return;
+    const { group } = batch;
     const now = performance.now();
-    this.active.lastProgress = now;
-    if (group.firstAudioAt === undefined) {
-      group.firstAudioAt = now;
+    batch.lastProgress = group.lastAudioAt = now;
+    group.firstAudioAt ??= now;
+    group.audioSamples = (group.audioSamples ?? 0) + pcm.length;
+    if (this.active.keys().next().value === id) this.sendAudio(group, pcm);
+    else {
+      if (this.outputQueueMs() + (this.heldSamples + pcm.length) * 1000 / TTS_RATE > this.settings.maxQueueMs) {
+        this.counters.droppedOutputMs += pcm.length * 1000 / TTS_RATE;
+        this.fail(new ProviderError('Out-of-order TTS audio exceeded the playback queue limit', false));
+        return;
+      }
+      batch.held.push(pcm);
+      this.heldSamples += pcm.length;
+    }
+  }
+
+  private sendAudio(group: Group, pcm: Int16Array) {
+    const output = this.convertRate(pcm);
+    if (!output.length) return;
+    if (group.firstSentAt === undefined) {
+      group.firstSentAt = performance.now();
       this.io.event({ type: 'group', group });
     }
-    this.output(group.id, this.convertRate(pcm));
+    this.output(group.id, output);
   }
 
   private output(id: number, pcm: Int16Array) {
@@ -277,17 +332,33 @@ export class ConversionSession {
     }
   }
 
-  private finishBatch() {
-    const active = this.active;
+  private finishBatch(id: number) {
+    const active = this.active.get(id);
     if (!active) return;
     if (active.group.firstAudioAt === undefined) {
       this.fail(new ProviderError('TTS finished a non-empty segment without audio'));
       return;
     }
-    this.active = undefined;
-    this.io.event({ type: 'groupEnd', id: active.group.id });
+    active.group.providerDoneAt = performance.now();
+    this.releaseOrderedAudio();
     this.pump(performance.now());
-    if (this.stopping && this.sttDone && !this.active && !this.pending.length) this.complete();
+    if (this.ready && this.stopping && this.sttDone && !this.active.size && !this.pending.length) this.complete();
+  }
+
+  private releaseOrderedAudio() {
+    for (const [id, batch] of this.active) {
+      for (const pcm of batch.held) {
+        this.heldSamples -= pcm.length;
+        this.sendAudio(batch.group, pcm);
+        if (!this.ready) return;
+      }
+      batch.held = [];
+      if (batch.group.providerDoneAt === undefined) return;
+      batch.group.outputDoneAt = performance.now();
+      this.io.event({ type: 'group', group: batch.group });
+      this.io.event({ type: 'groupEnd', id });
+      this.active.delete(id);
+    }
   }
 
   private finishStt() {
@@ -297,7 +368,7 @@ export class ConversionSession {
     this.counters.abandonedWords += this.stabilizer.clear();
     this.flushRequested = true;
     this.pump(performance.now());
-    if (!this.active && !this.pending.length) this.complete();
+    if (this.ready && !this.active.size && !this.pending.length) this.complete();
   }
 
   stop() {
@@ -318,14 +389,22 @@ export class ConversionSession {
 
   private discard() {
     this.counters.abandonedWords += this.stabilizer.clear() +
-      this.pending.reduce((sum, item) => sum + item.segment.words.length, 0) + (this.active?.words ?? 0);
+      this.pending.reduce((sum, item) => sum + item.segment.words.length, 0);
+    for (const { trace } of this.pending) this.io.event({ type: 'segment', segment: { ...trace, abandoned: true } });
+    for (const { group, words } of this.active.values()) {
+      this.counters.abandonedWords += words;
+      this.io.event({ type: 'group', group: { ...group, abandoned: true } });
+    }
+    this.counters.droppedOutputMs += this.heldSamples * 1000 / TTS_RATE;
     this.pending = [];
-    this.active = undefined;
+    this.active.clear();
+    this.heldSamples = 0;
     this.flushRequested = false;
     this.frames = [];
     this.streamSamples = 0;
     this.voicedSinceResult = 0;
     this.firstTextId = undefined;
+    this.stabilizer.resetWindows();
     this.commitments = [];
     this.lastVoiceAt = -Infinity;
     this.lastTranscriptAt = performance.now();
@@ -376,9 +455,9 @@ export class ConversionSession {
       this.stabilizer.tick(now, now - this.lastVoiceAt >= this.settings.endpointMs);
     }
     if (this.closed) return;
-    if (this.pending.length > 24 || (this.pending.length > 0 && now - this.pending[0].queuedAt > 8000)) {
+    if (this.pending.length > 24 || (this.pending.length > 0 && now - this.pending[0].trace.queuedAt > 8000)) {
       this.fail(new ProviderError('TTS text queue exceeded its time or length limit', false));
-    } else if (this.active && now - this.active.lastProgress > 8000) {
+    } else if ([...this.active.values()].some(batch => batch.group.providerDoneAt === undefined && now - batch.lastProgress > 8000)) {
       this.fail(new ProviderError('TTS stream stopped producing audio'));
     } else if (this.stopping && !this.sttDone && now - this.stoppingAt > 6500) {
       this.endWithError('STT did not finish its graceful drain');

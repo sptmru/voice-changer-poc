@@ -26,7 +26,7 @@ export function alignTracks(original: TimedWord[], converted: TimedWord[]) {
     }
     [current, previous] = [previous, current];
   }
-  const pairs: { word: string; originalStart: number; convertedStart: number; onsetMs: number }[] = [];
+  const pairs: { word: string; originalStart: number; originalEnd: number; convertedStart: number; convertedEnd: number; onsetMs: number }[] = [];
   let i = original.length;
   let j = converted.length;
   while (i && j) {
@@ -34,16 +34,25 @@ export function alignTracks(original: TimedWord[], converted: TimedWord[]) {
     if (direction === 1) {
       const source = original[i - 1];
       const output = converted[j - 1];
-      pairs.push({ word: source.word, originalStart: source.start, convertedStart: output.start, onsetMs: (output.start - source.start) * 1000 });
+      pairs.push({ word: source.word, originalStart: source.start, originalEnd: source.end,
+        convertedStart: output.start, convertedEnd: output.end, onsetMs: (output.start - source.start) * 1000 });
     }
     if (direction !== 4) i--;
     if (direction !== 3) j--;
   }
   pairs.reverse();
+  const onset = pairs.map(pair => pair.onsetMs);
+  const windowSize = Math.min(20, Math.floor(pairs.length / 2));
+  const early = windowSize ? percentiles(onset.slice(0, windowSize)).p50 : undefined;
+  const late = windowSize ? percentiles(onset.slice(-windowSize)).p50 : undefined;
+  const sumWordMs = (words: TimedWord[]) => words.reduce((sum, word) => sum + (word.end - word.start) * 1000, 0);
   return {
     originalWords: original.length, convertedWords: converted.length, matchedWords: pairs.length,
     coverage: original.length ? pairs.length / original.length : undefined,
     editDistance: previous[converted.length],
-    estimatedOnsetDelayMs: percentiles(pairs.map(pair => pair.onsetMs)), pairs,
+    estimatedOnsetDelayMs: percentiles(onset), pairs,
+    estimatedOnsetUnder600: onset.filter(value => value >= 0 && value < 600).length,
+    onsetDrift: { windowSize, earlyP50: early, lateP50: late, growthMs: early === undefined || late === undefined ? undefined : late - early },
+    summedAsrWordMs: { original: sumWordMs(original), converted: sumWordMs(converted) },
   };
 }

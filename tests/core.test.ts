@@ -86,6 +86,24 @@ test('unfinalized words lost at a provider window transition are counted', () =>
   assert.equal(result('next phrase', 2, true, 'new'), 2);
 });
 
+test('ultra commits interim prefixes immediately while guarding the revisable Nova tail', () => {
+  const { result, spoken, conflicts, stabilizer } = setup({ profile: 'ultra', strategy: 'adaptive' });
+  result('please call Ann', 1);
+  assert.deepEqual(spoken, ['please call']);
+  stabilizer.tick(500, true);
+  assert.deepEqual(spoken, ['please call']);
+  result('please call Andy', 600);
+  result('please call Andy today', 650);
+  assert.deepEqual(spoken, ['please call', 'Andy']);
+  result('please call Andy today.', 700, true);
+  assert.deepEqual(spoken, ['please call', 'Andy', 'today.']);
+  assert.deepEqual(conflicts, []);
+
+  const ink = setup({ profile: 'ultra', stt: 'cartesia' });
+  ink.result('hello', 1);
+  assert.deepEqual(ink.spoken, ['hello']);
+});
+
 test('resampling keeps exact long-run sample counts and chunk-independent fractional phase', () => {
   const signal = Float32Array.from({ length: 44100 }, (_, i) => Math.sin(i / 19));
   const run = (from: number, to: number) => {

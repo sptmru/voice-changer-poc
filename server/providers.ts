@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import type { RawData } from 'ws';
 import type { Provider, Settings, Transcript, Word } from '../shared/protocol.js';
+import { ttsSampleRate } from '../shared/protocol.js';
 import { normalize, tokenize } from '../shared/text.js';
 
 const CARTESIA_VERSION = '2026-08-14';
-export const TTS_RATE = 24000;
+export const TTS_RATE = ttsSampleRate;
 const regions = {
   global: 'api.deepgram.com', us: 'api.us.deepgram.com', eu: 'api.eu.deepgram.com',
   au: 'api.au.deepgram.com', in: 'api.in.deepgram.com',
@@ -117,10 +118,12 @@ function validateStatus(message: Record<string, unknown>, label: string) {
 
 function wordsWithTimes(value: unknown): Word[] {
   if (!Array.isArray(value)) return [];
-  return value.flatMap((word: { word?: unknown; punctuated_word?: unknown; start?: unknown; end?: unknown } | null) => {
+  return value.flatMap((word: { word?: unknown; punctuated_word?: unknown; start?: unknown; end?: unknown; confidence?: unknown } | null) => {
     const text = word?.punctuated_word ?? word?.word;
     if (typeof text !== 'string' || !text.trim()) return [];
-    return [{ text: text.trim(), start: typeof word?.start === 'number' ? word.start : undefined, end: typeof word?.end === 'number' ? word.end : undefined }];
+    return [{ text: text.trim(), start: typeof word?.start === 'number' ? word.start : undefined,
+      end: typeof word?.end === 'number' ? word.end : undefined,
+      confidence: typeof word?.confidence === 'number' ? word.confidence : undefined }];
   });
 }
 
@@ -149,15 +152,17 @@ export interface SttStream {
 }
 
 export type TtsCallbacks = {
-  audio: (pcm: Int16Array) => void;
-  done: () => void;
+  audio: (pcm: Int16Array, groupId: number) => void;
+  done: (groupId: number) => void;
   failure: (error: ProviderError) => void;
 };
 
 export interface TtsStream {
   ready: Promise<void>;
-  submit(parts: string[], now: number): number;
-  complete(): void;
+  maxInFlight: number;
+  submit(parts: string[], now: number, groupId?: number): {
+    chars: number; flushAt: number; providerContext?: string; providerFlush?: number;
+  };
   dispose(cancel: boolean): void;
 }
 
@@ -211,7 +216,7 @@ export function createStt(env: ProviderEnv, settings: Settings, rate: number, ca
         if (Number.isFinite(end)) finalizedThrough = end;
         revision++;
       }
-      callbacks.result({ id, words, final, boundary: message.speech_final === true });
+      callbacks.result({ id, words, final, boundary: message.speech_final === true, audioThrough: Number.isFinite(end) ? end : undefined });
       return;
     }
     if (message.type === 'turn.start') { cartesiaEnded = false; speechNoticeAt = performance.now(); return; }
@@ -262,42 +267,46 @@ export class AuraAllowance {
 
 export function createTts(env: ProviderEnv, settings: Settings, callbacks: TtsCallbacks, allowance = new AuraAllowance()): TtsStream {
   const deepgram = settings.tts === 'deepgram';
+  const ultra = settings.profile === 'ultra';
+  const maxInFlight = !deepgram && ultra ? 4 : 1;
   const channel = deepgram
     ? connect(env, 'deepgram', '/v1/speak', { model: settings.voice, encoding: 'linear16', sample_rate: String(TTS_RATE) })
     : connect(env, 'cartesia', '/tts/websocket', {});
   let context: string | undefined;
   let idle: ReturnType<typeof setTimeout> | undefined;
-  let pending = false;
-  let flushId = 0;
-  let oddByte: number | undefined;
+  const pending = new Map<number, { groupId: number; oddByte?: number }>();
+  let nextFlush = 0;
   let lastAudioAt = 0;
   const request = (transcript: string, continuation: boolean, flush = false) => ({
     model_id: 'sonic-3.6', transcript, voice: settings.voice, language: 'en-AU',
     output_format: { container: 'raw', encoding: 'pcm_s16le', sample_rate: TTS_RATE },
-    context_id: context, continue: continuation, max_buffer_delay_ms: 100, ...(flush ? { flush: true } : {}),
+    context_id: context, continue: continuation, max_buffer_delay_ms: ultra ? 0 : 100, ...(flush ? { flush: true } : {}),
+    ...(settings.sonicSpeed !== 1 ? { generation_config: { speed: settings.sonicSpeed } } : {}),
   });
   const endContext = () => {
     clearTimeout(idle);
-    if (context && !pending && channel.socket.readyState === WebSocket.OPEN) {
+    if (context && !pending.size && channel.socket.readyState === WebSocket.OPEN) {
       channel.send(request('', false));
       context = undefined;
     }
   };
-  const drain = () => {
-    if (!pending) return;
-    if (oddByte !== undefined) throw new ProviderError('TTS output ended with a partial PCM sample');
-    pending = false;
-    if (!deepgram) idle = setTimeout(endContext, Math.max(0, lastAudioAt + 650 - performance.now()));
-    callbacks.done();
+  const drain = (id: number) => {
+    const item = pending.get(id);
+    if (!item) return;
+    if (item.oddByte !== undefined) throw new ProviderError('TTS output ended with a partial PCM sample');
+    pending.delete(id);
+    if (!deepgram && !pending.size) idle = setTimeout(endContext, Math.max(0, lastAudioAt + 650 - performance.now()));
+    callbacks.done(item.groupId);
   };
-  const pcm = (bytes: Buffer) => {
-    if (!pending || !bytes.length) return;
+  const pcm = (bytes: Buffer, id: number) => {
+    const item = pending.get(id);
+    if (!item || !bytes.length) return;
     lastAudioAt = performance.now();
-    if (oddByte !== undefined) bytes = Buffer.concat([Buffer.of(oddByte), bytes]);
-    oddByte = bytes.length % 2 ? bytes[bytes.length - 1] : undefined;
+    if (item.oddByte !== undefined) bytes = Buffer.concat([Buffer.of(item.oddByte), bytes]);
+    item.oddByte = bytes.length % 2 ? bytes[bytes.length - 1] : undefined;
     const output = new Int16Array(Math.floor(bytes.length / 2));
     for (let i = 0; i < output.length; i++) output[i] = bytes.readInt16LE(i * 2);
-    if (output.length) callbacks.audio(output);
+    if (output.length) callbacks.audio(output, item.groupId);
   };
   channel.onFailure = callbacks.failure;
   channel.onClose = () => {
@@ -305,50 +314,51 @@ export function createTts(env: ProviderEnv, settings: Settings, callbacks: TtsCa
     callbacks.failure(new ProviderError(`${settings.tts} TTS connection closed`));
   };
   channel.onMessage = (data, binary) => {
-    if (binary && deepgram) { pcm(rawBuffer(data)); return; }
+    if (binary && deepgram) { pcm(rawBuffer(data), 0); return; }
     const message = json(data);
     if (!deepgram && typeof message.context_id === 'string' && message.context_id !== context) return;
     validateStatus(message, `${settings.tts} TTS`);
     if (deepgram) {
-      if (message.type === 'Flushed') drain();
+      if (message.type === 'Flushed') drain(0);
       if (message.type === 'Warning') {
         const code = String(message.code ?? 'unknown').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
         throw new ProviderError(`Deepgram TTS warning (${code})`, false);
       }
-    } else if (message.context_id === context && pending) {
-      if (message.type === 'chunk' && typeof message.data === 'string' &&
-        (message.flush_id === undefined || message.flush_id === flushId)) pcm(Buffer.from(message.data, 'base64'));
-      if (message.type === 'flush_done' && message.flush_done === true && message.flush_id === flushId) drain();
+    } else if (context && message.context_id === context) {
+      if (message.type === 'chunk' && typeof message.data === 'string') {
+        const id = typeof message.flush_id === 'number' ? message.flush_id : undefined;
+        if (id === undefined || !pending.has(id)) throw new ProviderError('Cartesia PCM could not be matched to a pending flush', false);
+        pcm(Buffer.from(message.data, 'base64'), id);
+      }
+      if (message.type === 'flush_done' && message.flush_done === true && typeof message.flush_id === 'number') drain(message.flush_id);
     }
   };
   return {
     ready: channel.ready,
-    submit(parts, now) {
-      if (pending) throw new Error('Previous TTS flush is still in flight');
+    maxInFlight,
+    submit(parts, now, groupId = 0) {
+      if (pending.size >= maxInFlight) throw new Error('TTS submission window is full');
       clearTimeout(idle);
       if (deepgram) {
         const text = parts.join(' ');
         const chars = Array.from(text).length;
         if (chars > 2000) throw new ProviderError('Aura-2 input exceeded 2,000 characters', false);
         allowance.consume(now, chars);
-        pending = true;
+        pending.set(0, { groupId });
         channel.send({ type: 'Speak', text });
         channel.send({ type: 'Flush' });
-        return chars;
+        return { chars, flushAt: performance.now() };
       }
-      let chars = 0;
-      for (const part of parts) {
-        const text = context ? ' ' + part.trimStart() : part.trimStart();
-        if (!context) { context = randomUUID(); flushId = 0; }
-        channel.send(request(text, true));
-        chars += Array.from(text).length;
-      }
-      flushId++;
-      pending = true;
-      channel.send(request('', true, true));
-      return chars;
+      const text = (context ? ' ' : '') + parts.join(' ').trimStart();
+      if (!context) { context = randomUUID(); nextFlush = 0; }
+      // The pinned API emits zero-based IDs. A zero-delay continuation
+      // implicitly flushes, so an extra empty flush would consume another ID.
+      const providerFlush = nextFlush++;
+      pending.set(providerFlush, { groupId });
+      channel.send(request(text, true));
+      if (!ultra) channel.send(request('', true, true));
+      return { chars: Array.from(text).length, flushAt: performance.now(), providerContext: context, providerFlush };
     },
-    complete: endContext,
     dispose(cancel) {
       clearTimeout(idle);
       if (cancel) channel.abort(deepgram ? { type: 'Clear' } : context ? { context_id: context, cancel: true } : undefined);

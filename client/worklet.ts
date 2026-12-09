@@ -9,6 +9,8 @@ declare abstract class AudioWorkletProcessor {
 }
 declare function registerProcessor(name: string, processor: typeof VoiceProcessor): void;
 
+type GroupPlayback = { prebuffer: number; rendered: number; remaining: number; through?: number };
+
 class VoiceProcessor extends AudioWorkletProcessor {
   private config: WorkletOptions;
   private input: Resampler;
@@ -27,6 +29,8 @@ class VoiceProcessor extends AudioWorkletProcessor {
   private running = false;
   private lastId?: number;
   private latestId?: number;
+  private queuedGroups = new Map<number, GroupPlayback>();
+  private prebuffer = 0;
   private endedThrough = 0;
   private underruns = 0;
   private overflow = 0;
@@ -62,13 +66,31 @@ class VoiceProcessor extends AudioWorkletProcessor {
         case 'inputAck': this.inputPending = Math.max(0, this.inputPending - 1); break;
         case 'audio': {
           const samples = this.output.run(Float32Array.from(data.pcm, value => value / 32768));
+          const aheadFrames = this.queue.length;
+          if (!this.queue.push(samples, data.pcm.length, data.id)) {
+            this.overflow += samples.length;
+            break;
+          }
+          if (data.id > 0) {
+            const existing = this.queuedGroups.get(data.id);
+            if (existing) existing.remaining += samples.length;
+            else {
+              this.queuedGroups.set(data.id, { prebuffer: this.prebuffer, rendered: this.rendered, remaining: samples.length });
+              this.send({ type: 'queued', id: data.id, frame: currentFrame, aheadFrames });
+            }
+          }
           this.latestId = data.id;
-          if (!this.queue.push(samples, data.pcm.length, data.id)) this.overflow += samples.length;
           break;
         }
-        case 'groupEnd': this.endedThrough = data.id; break;
+        case 'groupEnd': {
+          this.endedThrough = data.id;
+          const group = this.queuedGroups.get(data.id);
+          if (group) this.finishGroup(data.id, group);
+          break;
+        }
         case 'reset':
           this.queue.clear();
+          this.queuedGroups.clear();
           this.running = false;
           this.latestId = this.lastId = undefined;
           this.output = new Resampler(this.config.outputRate, sampleRate);
@@ -80,6 +102,12 @@ class VoiceProcessor extends AudioWorkletProcessor {
   }
 
   private send(message: WorkletOutput, transfer: Transferable[] = []) { this.port.postMessage(message, transfer); }
+
+  private finishGroup(id: number, group: GroupPlayback) {
+    if (group.remaining || group.through === undefined || id > this.endedThrough) return;
+    this.send({ type: 'renderEnd', id, frame: group.through });
+    this.queuedGroups.delete(id);
+  }
 
   private putInput(input: Float32Array) {
     for (const sample of this.input.run(input)) {
@@ -140,10 +168,22 @@ class VoiceProcessor extends AudioWorkletProcessor {
     const available = this.queue.length;
     const shortFinal = this.latestId !== undefined && this.latestId > 0 && this.latestId <= this.endedThrough;
     if (available && (this.draining || shortFinal || available >= sampleRate * this.config.playbackMs / 1000)) this.running = true;
+    if (available && !this.running) this.prebuffer += size;
     if (this.running) {
       const rendered = this.queue.pull(output, (id, offset) => {
-        if (id !== this.lastId) this.send({ type: 'render', id, frame: currentFrame + offset });
+        if (id !== this.lastId) {
+          const queued = this.queuedGroups.get(id);
+          this.send({ type: 'render', id, frame: currentFrame + offset,
+            prebufferFrames: queued ? this.prebuffer - queued.prebuffer : 0,
+            priorAudioFrames: queued ? this.rendered + offset - queued.rendered : 0 });
+        }
         this.lastId = id;
+      }, (id, count, through) => {
+        const group = this.queuedGroups.get(id);
+        if (!group) return;
+        group.remaining -= count;
+        group.through = currentFrame + through;
+        this.finishGroup(id, group);
       });
       this.rendered += rendered;
       if (rendered < size) {

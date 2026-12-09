@@ -152,7 +152,9 @@ export function beginSession(options: {
         if (!finishing) control({ type: 'stop' });
         break;
       case 'dropInput': snapshot.clientDroppedMs += data.samples * 1000 / measure.inputRate; break;
-      case 'render': latency.render(data.id, data.frame); break;
+      case 'queued': latency.queued(data.id, data.frame, data.aheadFrames); break;
+      case 'render': latency.render(data.id, data.frame, data.prebufferFrames, data.priorAudioFrames); break;
+      case 'renderEnd': latency.renderEnd(data.id, data.frame); break;
       case 'stats': {
         snapshot.inputDb = data.inputDb;
         snapshot.outputDb = data.outputDb;
@@ -280,6 +282,7 @@ export function beginSession(options: {
           break;
         }
         case 'firstText': latency.firstText(event); break;
+        case 'segment': latency.segment(event.segment); break;
         case 'group': latency.group(event.group); break;
         case 'groupEnd': workletMessage({ type: 'groupEnd', id: event.id }); break;
         case 'stats':

@@ -5,7 +5,7 @@ import type { IncomingMessage } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
 import WebSocket, { WebSocketServer } from 'ws';
 import type { RawData } from 'ws';
-import { clientControl, providers } from '../shared/protocol.js';
+import { clientControl, effectiveSettings, providers } from '../shared/protocol.js';
 import type { ServerEvent } from '../shared/protocol.js';
 import { ConversionSession } from './session.js';
 import { AuraAllowance, createStt, createTts } from './providers.js';
@@ -97,7 +97,7 @@ export function createApp(options: {
     client.on('message', (data: RawData, binary) => {
       const receivedAt = performance.now();
       const bytes = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
-      if (binary) { session?.media(bytes); return; }
+      if (binary) { session?.media(bytes, receivedAt); return; }
       let parsed: ReturnType<typeof clientControl.safeParse>;
       try { parsed = clientControl.safeParse(JSON.parse(bytes.toString())); }
       catch { client.close(1007, 'Invalid JSON'); return; }
@@ -106,7 +106,7 @@ export function createApp(options: {
       if (message.type === 'ping') event({ type: 'pong', clientAt: message.at, receivedAt, sentAt: performance.now() });
       else if (message.type === 'start' && !session) {
         clearTimeout(startTimer);
-        session = new ConversionSession(message.settings, factory, {
+        session = new ConversionSession(effectiveSettings(message.settings), factory, {
           event,
           audio: value => { if (client.readyState === WebSocket.OPEN) client.send(value); },
           buffered: () => client.bufferedAmount,
