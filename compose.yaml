@@ -1,0 +1,11 @@
+services:
+  voice-lab:
+    build: .
+    ports:
+      - "127.0.0.1:${PORT:-5231}:${PORT:-5231}"
+    environment:
+      DEEPGRAM_API_KEY: ${DEEPGRAM_API_KEY:-}
+      DEEPGRAM_REGION: ${DEEPGRAM_REGION:-global}
+      CARTESIA_API_KEY: ${CARTESIA_API_KEY:-}
+      CARTESIA_USD_PER_MILLION: ${CARTESIA_USD_PER_MILLION:-65}
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-http://127.0.0.1:${PORT:-5231}}
